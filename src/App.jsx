@@ -261,7 +261,12 @@ function evaluateStudyHeuristic(study, criteria) {
 }
 
 async function evaluateStudyWithGemini(study, criteria) {
-  const apiKey = '';
+  const apiKey =
+    (typeof import.meta !== 'undefined' && import.meta.env?.VITE_GEMINI_API_KEY) ||
+    '';
+  if (!apiKey) {
+    return evaluateStudyHeuristic(study, criteria);
+  }
   const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${apiKey}`;
 
   const incList = criteria
@@ -495,7 +500,7 @@ export default function App() {
   const [autoEvaluations, setAutoEvaluations] = useState({});
 
   // Stato interfaccia locale
-  const [activeTab, setActiveTab] = useState('autoEval'); // dashboard | screening | paste | autoEval | studies | criteria | conflicts | export
+  const [activeTab, setActiveTab] = useState('screening'); // dashboard | screening | paste | autoEval | studies | criteria | conflicts | export
   const [toast, setToast] = useState(null);
 
   // Stato specifico per Screening (stile Rayyan)

@@ -498,8 +498,11 @@ export default function App() {
   const [activeTab, setActiveTab] = useState('autoEval'); // dashboard | screening | paste | autoEval | studies | criteria | conflicts | export
   const [toast, setToast] = useState(null);
 
-  // Stato specifico per Screening
+  // Stato specifico per Screening (stile Rayyan)
   const [currentStudyIndex, setCurrentStudyIndex] = useState(0);
+  const [screeningFilter, setScreeningFilter] = useState('all'); // all | unscreened | include | exclude | maybe | conflict
+  const [screeningSearch, setScreeningSearch] = useState('');
+  const [autoAdvance, setAutoAdvance] = useState(true);
   const [draftNotes, setDraftNotes] = useState('');
   const [showAiSuggestions, setShowAiSuggestions] = useState(true);
   const [aiLoadingStudyId, setAiLoadingStudyId] = useState(null);
@@ -654,16 +657,57 @@ export default function App() {
 
   const stats = useMemo(() => {
     let unscreened = 0;
+    let included = 0;
+    let excluded = 0;
+    let maybe = 0;
+    let conflict = 0;
     studies.forEach((s) => {
       const st = computeStudyStatus(s.id, decisionsByStudy[s.id], finalDecisions[s.id]);
       if (st.status === 'unscreened') unscreened++;
+      else if (st.status === 'include') included++;
+      else if (st.status === 'exclude') excluded++;
+      else if (st.status === 'maybe') maybe++;
+      else if (st.status === 'conflict') conflict++;
     });
-    return { total: studies.length, unscreened };
+    const screened = studies.length - unscreened;
+    return { total: studies.length, screened, unscreened, included, excluded, maybe, conflict };
   }, [studies, decisionsByStudy, finalDecisions]);
+
+  const filteredStudies = useMemo(() => {
+    const q = screeningSearch.trim().toLowerCase();
+    return studies.filter((s) => {
+      const st = computeStudyStatus(s.id, decisionsByStudy[s.id], finalDecisions[s.id]);
+      const matchFilter = screeningFilter === 'all' || st.status === screeningFilter;
+      const matchSearch =
+        !q ||
+        (s.title || '').toLowerCase().includes(q) ||
+        (s.abstract || '').toLowerCase().includes(q) ||
+        (s.authors || '').toLowerCase().includes(q);
+      return matchFilter && matchSearch;
+    });
+  }, [studies, decisionsByStudy, finalDecisions, screeningFilter, screeningSearch]);
 
   const currentStudy = studies[currentStudyIndex] || studies[0] || null;
 
-  const saveDecision = async (decision, reasons = [], notes = '') => {
+  const selectStudyById = (studyId) => {
+    const idx = studies.findIndex((s) => s.id === studyId);
+    if (idx !== -1) {
+      setCurrentStudyIndex(idx);
+      const existing = decisionsByStudy[studyId]?.[currentReviewerId];
+      setDraftNotes(existing?.notes || '');
+    }
+  };
+
+  const goToRelativeStudy = (delta) => {
+    if (studies.length <= 1) return;
+    const nextIdx = (currentStudyIndex + delta + studies.length) % studies.length;
+    setCurrentStudyIndex(nextIdx);
+    const nextStudy = studies[nextIdx];
+    const existing = decisionsByStudy[nextStudy?.id]?.[currentReviewerId];
+    setDraftNotes(existing?.notes || '');
+  };
+
+  const saveDecision = async (decision, reasons = [], notes = '', shouldAdvance = false) => {
     if (!currentStudy) return;
     const reviewer = profiles.find((p) => p.id === currentReviewerId) || profiles[0];
     const decId = `dec-${currentStudy.id}-${reviewer.id}`;
@@ -689,7 +733,38 @@ export default function App() {
       }
     }
     showToast(`Decisione salvata (${reviewer.name}): ${decision.toUpperCase()}`, 'success');
+    if (shouldAdvance && studies.length > 1) {
+      setTimeout(() => goToRelativeStudy(1), 120);
+    }
   };
+
+  // Scorciatoie da tastiera stile Rayyan nello Screening
+  useEffect(() => {
+    if (activeTab !== 'screening') return;
+    const onKeyDown = (e) => {
+      const tag = (e.target?.tagName || '').toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+      const k = e.key.toLowerCase();
+      if (k === 'i') {
+        e.preventDefault();
+        saveDecision('include', [], draftNotes, autoAdvance);
+      } else if (k === 'e') {
+        e.preventDefault();
+        saveDecision('exclude', [], draftNotes, autoAdvance);
+      } else if (k === 'm') {
+        e.preventDefault();
+        saveDecision('maybe', [], draftNotes, autoAdvance);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        goToRelativeStudy(1);
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        goToRelativeStudy(-1);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeTab, currentStudyIndex, studies, draftNotes, autoAdvance, currentReviewerId]);
 
   const handleSavePastedSingle = async (goToScreening = false) => {
     if (!pasteSingle.title.trim() && !pasteSingle.abstract.trim()) {
@@ -830,96 +905,109 @@ export default function App() {
 
   const handleSavePastedBatch = async () => {
     if (pasteBatchPreview.length === 0) return;
+    const now = Date.now();
     const newStudies = pasteBatchPreview.map((item, idx) => ({
-      id: `st-${Date.now()}-${idx}`,
+      id: `st-${now}-${idx}`,
       title: item.title,
       authors: item.authors || '',
       year: item.year || '',
       journal: item.journal || '',
       doi: item.doi || '',
       pmid: item.pmid || '',
-      abstract: item.abstract,
-      createdAt: Date.now() + idx,
+      abstract: item.abstract || '',
+      createdAt: now - idx,
     }));
-    setStudies((prev) => [...newStudies, ...prev]);
-    if (user) {
-      try {
-        for (const s of newStudies) {
-          await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'studies', s.id), s);
-        }
-      } catch (err) {
-        console.error('Errore salvataggio batch su Firestore:', err);
-      }
-    }
 
-    if (pasteBatchAutoEval !== 'none') {
-      const nextEvals = {};
-      for (const s of newStudies) {
-        nextEvals[s.id] =
+    setStudies((prev) => [...newStudies, ...prev]);
+
+    for (const st of newStudies) {
+      if (user) {
+        try {
+          await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'studies', st.id), st);
+        } catch (err) {
+          console.error('Errore salvataggio batch su Firestore:', err);
+        }
+      }
+      if (pasteBatchAutoEval !== 'none') {
+        const res =
           pasteBatchAutoEval === 'ai'
-            ? await evaluateStudyWithGemini(s, criteria)
-            : evaluateStudyHeuristic(s, criteria);
+            ? await evaluateStudyWithGemini(st, criteria)
+            : evaluateStudyHeuristic(st, criteria);
+        setAutoEvaluations((prev) => ({ ...prev, [st.id]: res }));
         if (user) {
           try {
             await setDoc(
-              doc(db, 'artifacts', appId, 'public', 'data', 'autoEvaluations', s.id),
-              nextEvals[s.id]
+              doc(db, 'artifacts', appId, 'public', 'data', 'autoEvaluations', st.id),
+              res
             );
           } catch (err) {
-            console.error('Errore salvataggio AI batch su Firestore:', err);
+            console.error('Errore salvataggio valutazione batch su Firestore:', err);
           }
         }
       }
-      setAutoEvaluations((prev) => ({ ...prev, ...nextEvals }));
     }
 
-    const count = newStudies.length;
     setPasteBatchRaw('');
     setPasteBatchPreview([]);
-    showToast(`${count} studi aggiunti correttamente!`, 'success');
+    showToast(`${newStudies.length} studi importati correttamente!`, 'success');
+    setActiveTab('autoEval');
   };
-
-  const navItems = [
-    { id: 'screening', label: 'Screening', icon: FileSearch, badge: stats.unscreened || null },
-    { id: 'paste', label: 'Incolla Abstract', icon: ClipboardPaste },
-    {
-      id: 'autoEval',
-      label: 'Valutazione AI',
-      icon: Bot,
-      badge: Object.keys(autoEvaluations).length || null,
-      badgeColor: 'bg-indigo-500 text-white',
-    },
-  ];
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col lg:flex-row">
-      {/* Sidebar navigazione */}
-      <aside className="w-full lg:w-64 bg-white border-b lg:border-b-0 lg:border-r border-slate-200 p-4 flex flex-col gap-4">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 font-bold text-indigo-700 text-lg">
-            <Sparkles className="w-5 h-5" />
-            <span>SciScreen</span>
+      {/* Notifica Toast */}
+      {toast && (
+        <div
+          className={`fixed bottom-5 right-5 z-50 px-4 py-3 rounded-xl shadow-lg text-sm font-semibold text-white transition ${
+            toast.type === 'error'
+              ? 'bg-rose-600'
+              : toast.type === 'success'
+              ? 'bg-emerald-600'
+              : 'bg-slate-800'
+          }`}
+        >
+          {toast.message}
+        </div>
+      )}
+
+      {/* Barra laterale / Header */}
+      <aside className="w-full lg:w-64 bg-white border-b lg:border-b-0 lg:border-r border-slate-200 p-4 flex flex-col gap-4 shrink-0">
+        <div className="flex items-center justify-between lg:flex-col lg:items-start gap-2">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-indigo-600 text-white flex items-center justify-center font-extrabold text-sm shadow-sm">
+              SS
+            </div>
+            <div>
+              <h1 className="text-base font-extrabold text-slate-900 leading-tight">SciScreen</h1>
+              <p className="text-[11px] text-slate-500">Screening Collaborativo</p>
+            </div>
           </div>
           <span
-            className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+            className={`inline-flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-1 rounded-full border ${
               dbConnected
-                ? 'bg-emerald-100 text-emerald-700'
-                : 'bg-slate-100 text-slate-500'
+                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                : 'bg-amber-50 text-amber-700 border-amber-200'
             }`}
           >
+            <span
+              className={`w-2 h-2 rounded-full ${
+                dbConnected ? 'bg-emerald-500' : 'bg-amber-500'
+              }`}
+            />
             {dbConnected ? 'Cloud Sync' : 'Locale'}
           </span>
         </div>
 
+        {/* Profilo Revisore */}
         <div className="bg-slate-50 border border-slate-200 rounded-xl p-2.5 space-y-1">
-          <label className="flex items-center gap-1.5 text-[11px] font-bold text-slate-500 uppercase tracking-wider">
-            <Users className="w-3.5 h-3.5 text-indigo-600" />
+          <label className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+            <Users className="w-3.5 h-3.5" />
             Profilo Revisore
           </label>
           <select
             value={currentReviewerId}
             onChange={(e) => setCurrentReviewerId(e.target.value)}
-            className="w-full text-xs font-semibold bg-white border border-slate-300 rounded-lg px-2 py-1.5 outline-none focus:ring-2 focus:ring-indigo-500"
+            className="w-full text-xs font-semibold bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 outline-none focus:ring-2 focus:ring-indigo-500"
           >
             {profiles.map((p) => (
               <option key={p.id} value={p.id}>
@@ -928,8 +1016,14 @@ export default function App() {
             ))}
           </select>
         </div>
-        <nav className="flex lg:flex-col gap-1 overflow-x-auto">
-          {navItems.map((item) => {
+
+        {/* Navigazione */}
+        <nav className="flex lg:flex-col gap-1 overflow-x-auto pb-1 lg:pb-0">
+          {[
+            { id: 'screening', label: 'Screening', icon: FileSearch },
+            { id: 'autoEval', label: 'Valutazione AI', icon: Bot },
+            { id: 'paste', label: 'Incolla Abstract', icon: ClipboardPaste },
+          ].map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
             return (
@@ -937,264 +1031,401 @@ export default function App() {
                 key={item.id}
                 type="button"
                 onClick={() => setActiveTab(item.id)}
-                className={`flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-sm font-medium transition whitespace-nowrap ${
+                className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-semibold transition whitespace-nowrap ${
                   active
-                    ? 'bg-indigo-50 text-indigo-700 border border-indigo-200'
-                    : 'text-slate-600 hover:bg-slate-100 border border-transparent'
+                    ? 'bg-indigo-600 text-white shadow-sm'
+                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
                 }`}
               >
-                <span className="flex items-center gap-2">
-                  <Icon className="w-4 h-4" />
-                  <span>{item.label}</span>
-                </span>
-                {item.badge !== null && item.badge !== undefined && (
-                  <span
-                    className={`text-[11px] font-bold px-2 py-0.5 rounded-full ${
-                      item.badgeColor || 'bg-slate-200 text-slate-700'
-                    }`}
-                  >
-                    {item.badge}
-                  </span>
-                )}
+                <Icon className="w-4 h-4 shrink-0" />
+                {item.label}
               </button>
             );
           })}
         </nav>
+
+        {/* Riepilogo rapido */}
+        <div className="hidden lg:grid grid-cols-2 gap-2 mt-auto pt-4 border-t border-slate-100 text-center">
+          <div className="bg-slate-50 rounded-xl p-2 border border-slate-200/70">
+            <p className="text-lg font-extrabold text-slate-900">{stats.total}</p>
+            <p className="text-[10px] font-semibold text-slate-500 uppercase">Studi</p>
+          </div>
+          <div className="bg-emerald-50 rounded-xl p-2 border border-emerald-200/70">
+            <p className="text-lg font-extrabold text-emerald-700">{stats.included}</p>
+            <p className="text-[10px] font-semibold text-emerald-600 uppercase">Inclusi</p>
+          </div>
+        </div>
       </aside>
 
       {/* Contenuto principale */}
-      <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-7xl mx-auto w-full space-y-6">
-        {toast && (
-          <div className="bg-slate-900 text-white text-xs font-medium px-4 py-2.5 rounded-xl shadow-md inline-flex items-center gap-2">
-            <span>{toast.message}</span>
-          </div>
-        )}
-        {/* ================= VISTA: SCREENING ================= */}
+      <main className="flex-1 p-4 sm:p-6 lg:p-8 overflow-y-auto max-w-7xl w-full mx-auto">
+        {/* ================= VISTA: SCREENING (STILE RAYYAN) ================= */}
         {activeTab === 'screening' && currentStudy && (
-          <div className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 shadow-sm space-y-4">
-            <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-4">
-              <div className="space-y-1">
-                <h3 className="text-lg font-bold text-slate-900 leading-snug">
-                  {currentStudy.title}
-                </h3>
-                <p className="text-xs text-slate-500">
-                  {currentStudy.authors} {currentStudy.year ? `• ${currentStudy.year}` : ''}{' '}
-                  {currentStudy.journal ? `• ${currentStudy.journal}` : ''}
-                </p>
-              </div>
-              <StatusBadge
-                {...computeStudyStatus(
-                  currentStudy.id,
-                  decisionsByStudy[currentStudy.id],
-                  finalDecisions[currentStudy.id]
-                )}
-              />
-            </div>
-
-            <div className="space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                  Abstract
-                </h4>
-                <div className="flex items-center gap-3 text-[11px] text-slate-500">
-                  <span className="flex items-center gap-1">
-                    <span className="w-2.5 h-2.5 rounded bg-emerald-200 border border-emerald-400"></span>
-                    Inclusione
-                  </span>
-                  <span className="flex items-center gap-1">
-                    <span className="w-2.5 h-2.5 rounded bg-rose-200 border border-rose-400"></span>
-                    Esclusione
+          <div className="space-y-4">
+            {/* Barra di avanzamento stile Rayyan */}
+            <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex-1 space-y-1.5">
+                <div className="flex items-center justify-between text-xs font-semibold text-slate-600">
+                  <span>Progresso Screening</span>
+                  <span>
+                    {stats.screened} / {stats.total} studi valutati (
+                    {stats.total ? Math.round((stats.screened / stats.total) * 100) : 0}%)
                   </span>
                 </div>
+                <div className="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden flex">
+                  <div
+                    className="h-full bg-emerald-500 transition-all"
+                    style={{ width: `${stats.total ? (stats.included / stats.total) * 100 : 0}%` }}
+                  />
+                  <div
+                    className="h-full bg-amber-400 transition-all"
+                    style={{ width: `${stats.total ? (stats.maybe / stats.total) * 100 : 0}%` }}
+                  />
+                  <div
+                    className="h-full bg-rose-500 transition-all"
+                    style={{ width: `${stats.total ? (stats.excluded / stats.total) * 100 : 0}%` }}
+                  />
+                  <div
+                    className="h-full bg-purple-500 transition-all"
+                    style={{ width: `${stats.total ? (stats.conflict / stats.total) * 100 : 0}%` }}
+                  />
+                </div>
               </div>
-              <HighlightedAbstract text={currentStudy.abstract} criteria={criteria} />
+              <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-600 cursor-pointer shrink-0">
+                <input
+                  type="checkbox"
+                  checked={autoAdvance}
+                  onChange={(e) => setAutoAdvance(e.target.checked)}
+                  className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                />
+                Avanza al prossimo studio
+              </label>
             </div>
 
-            {/* PULSANTI DI VALUTAZIONE MANUALE */}
-            <div className="pt-3 border-t border-slate-100 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                  Valutazione Manuale ({profiles.find((p) => p.id === currentReviewerId)?.name})
-                </span>
-                {studies.length > 1 && (
-                  <div className="flex items-center gap-1.5 text-xs">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setCurrentStudyIndex((i) => (i > 0 ? i - 1 : studies.length - 1))
-                      }
-                      className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 font-medium"
-                    >
-                      ← Precedente
-                    </button>
-                    <span className="text-slate-500 font-medium px-1">
-                      {currentStudyIndex + 1} / {studies.length}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setCurrentStudyIndex((i) => (i < studies.length - 1 ? i + 1 : 0))
-                      }
-                      className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 font-medium"
-                    >
-                      Successivo →
-                    </button>
+            {/* Layout a 2 colonne stile Rayyan */}
+            <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
+              {/* Colonna sinistra: Filtri e lista studi */}
+              <div className="xl:col-span-4 bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden flex flex-col">
+                <div className="p-3 border-b border-slate-100 space-y-2.5">
+                  <input
+                    type="text"
+                    value={screeningSearch}
+                    onChange={(e) => setScreeningSearch(e.target.value)}
+                    placeholder="Cerca per titolo, autore o parola..."
+                    className="w-full text-xs border border-slate-300 rounded-xl px-3 py-2 outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                  <div className="flex flex-wrap gap-1.5">
+                    {[
+                      { id: 'all', label: `Tutti (${stats.total})` },
+                      { id: 'unscreened', label: `Attesa (${stats.unscreened})` },
+                      { id: 'include', label: `Inclusi (${stats.included})` },
+                      { id: 'maybe', label: `Verifica (${stats.maybe})` },
+                      { id: 'exclude', label: `Esclusi (${stats.excluded})` },
+                      { id: 'conflict', label: `Conflitti (${stats.conflict})` },
+                    ].map((f) => (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => setScreeningFilter(f.id)}
+                        className={`text-[11px] font-semibold px-2.5 py-1 rounded-full border transition ${
+                          screeningFilter === f.id
+                            ? 'bg-indigo-600 text-white border-indigo-600'
+                            : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                        }`}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
                   </div>
-                )}
-              </div>
-              <textarea
-                rows={2}
-                value={draftNotes}
-                onChange={(e) => setDraftNotes(e.target.value)}
-                placeholder="Note opzionali del revisore..."
-                className="w-full text-xs border border-slate-300 rounded-xl p-2.5 outline-none focus:ring-2 focus:ring-indigo-500"
-              />
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => saveDecision('include', [], draftNotes)}
-                  className="inline-flex items-center gap-1.5 text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 rounded-xl transition shadow-sm"
-                >
-                  ✓ Includi
-                </button>
-                <button
-                  type="button"
-                  onClick={() => saveDecision('exclude', [], draftNotes)}
-                  className="inline-flex items-center gap-1.5 text-xs font-semibold bg-rose-600 hover:bg-rose-700 text-white px-4 py-2 rounded-xl transition shadow-sm"
-                >
-                  ✕ Escludi
-                </button>
-                <button
-                  type="button"
-                  onClick={() => saveDecision('maybe', [], draftNotes)}
-                  className="inline-flex items-center gap-1.5 text-xs font-semibold bg-amber-500 hover:bg-amber-600 text-white px-4 py-2 rounded-xl transition shadow-sm"
-                >
-                  ? Da verificare
-                </button>
-              </div>
-            </div>
+                </div>
 
-            {/* PANNELLO VALUTAZIONE AUTOMATICA (AI / PAROLE CHIAVE) */}
-            <div className="pt-3 border-t border-slate-100">
-                    <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-                      <div className="flex items-center gap-2">
-                        <Bot className="w-4 h-4 text-indigo-600" />
-                        <span className="text-xs font-bold uppercase tracking-wider text-indigo-900">
-                          Valutazione Automatica
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-2">
+                <div className="divide-y divide-slate-100 max-h-[540px] overflow-y-auto">
+                  {filteredStudies.length === 0 ? (
+                    <p className="p-4 text-xs text-slate-400 italic text-center">
+                      Nessuno studio corrisponde al filtro selezionato.
+                    </p>
+                  ) : (
+                    filteredStudies.map((s) => {
+                      const active = s.id === currentStudy.id;
+                      const st = computeStudyStatus(
+                        s.id,
+                        decisionsByStudy[s.id],
+                        finalDecisions[s.id]
+                      );
+                      return (
                         <button
+                          key={s.id}
                           type="button"
-                          onClick={() => setShowAiSuggestions((v) => !v)}
-                          className={`text-[11px] font-semibold px-2.5 py-1 rounded-lg border transition ${
-                            showAiSuggestions
-                              ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
-                              : 'bg-slate-100 text-slate-500 border-slate-200'
+                          onClick={() => selectStudyById(s.id)}
+                          className={`w-full text-left p-3.5 transition hover:bg-slate-50 ${
+                            active
+                              ? 'bg-indigo-50/70 border-l-4 border-indigo-600'
+                              : 'border-l-4 border-transparent'
                           }`}
                         >
-                          {showAiSuggestions ? 'Nascondi suggerimenti AI' : 'Mostra suggerimenti AI'}
+                          <div className="flex items-start justify-between gap-2">
+                            <p className="text-xs font-bold text-slate-900 line-clamp-2 leading-snug">
+                              {s.title}
+                            </p>
+                            <span
+                              className={`shrink-0 w-2.5 h-2.5 rounded-full mt-1 ${
+                                st.status === 'include'
+                                  ? 'bg-emerald-500'
+                                  : st.status === 'exclude'
+                                  ? 'bg-rose-500'
+                                  : st.status === 'maybe'
+                                  ? 'bg-amber-400'
+                                  : st.status === 'conflict'
+                                  ? 'bg-purple-500'
+                                  : 'bg-slate-300'
+                              }`}
+                              title={st.label}
+                            />
+                          </div>
+                          <p className="text-[11px] text-slate-500 mt-1 line-clamp-1">
+                            {s.authors || 'Autore N/D'} {s.year ? `• ${s.year}` : ''}
+                          </p>
                         </button>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+
+              {/* Colonna destra: Dettaglio studio e bottoni rapidi */}
+              <div className="xl:col-span-8 bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 shadow-sm space-y-4">
+                <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-4">
+                  <div className="space-y-1">
+                    <h3 className="text-lg font-bold text-slate-900 leading-snug">
+                      {currentStudy.title}
+                    </h3>
+                    <p className="text-xs text-slate-500">
+                      {currentStudy.authors} {currentStudy.year ? `• ${currentStudy.year}` : ''}{' '}
+                      {currentStudy.journal ? `• ${currentStudy.journal}` : ''}
+                    </p>
+                  </div>
+                  <StatusBadge
+                    {...computeStudyStatus(
+                      currentStudy.id,
+                      decisionsByStudy[currentStudy.id],
+                      finalDecisions[currentStudy.id]
+                    )}
+                  />
+                </div>
+
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                      Abstract
+                    </h4>
+                    <div className="flex items-center gap-3 text-[11px] text-slate-500">
+                      <span className="flex items-center gap-1">
+                        <span className="w-2.5 h-2.5 rounded bg-emerald-200 border border-emerald-400"></span>
+                        Inclusione
+                      </span>
+                      <span className="flex items-center gap-1">
+                        <span className="w-2.5 h-2.5 rounded bg-rose-200 border border-rose-400"></span>
+                        Esclusione
+                      </span>
+                    </div>
+                  </div>
+                  <HighlightedAbstract text={currentStudy.abstract} criteria={criteria} />
+                </div>
+
+                {/* PULSANTI DI VALUTAZIONE MANUALE STILE RAYYAN */}
+                <div className="pt-3 border-t border-slate-100 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                      Decisione ({profiles.find((p) => p.id === currentReviewerId)?.name})
+                    </span>
+                    {studies.length > 1 && (
+                      <div className="flex items-center gap-1.5 text-xs">
                         <button
                           type="button"
-                          disabled={aiLoadingStudyId === currentStudy.id}
-                          onClick={() => handleEvaluateStudy(currentStudy)}
-                          className="inline-flex items-center gap-1.5 text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white px-3 py-1.5 rounded-lg transition shadow-sm"
+                          onClick={() => goToRelativeStudy(-1)}
+                          className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 font-medium"
                         >
-                          {aiLoadingStudyId === currentStudy.id ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <Sparkles className="w-3.5 h-3.5" />
-                          )}
-                          {autoEvaluations[currentStudy.id] ? 'Rivaluta con AI' : 'Valuta con AI'}
+                          ← Precedente
+                        </button>
+                        <span className="text-slate-500 font-medium px-1">
+                          {currentStudyIndex + 1} / {studies.length}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => goToRelativeStudy(1)}
+                          className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 font-medium"
+                        >
+                          Successivo →
                         </button>
                       </div>
-                    </div>
+                    )}
+                  </div>
 
-                    {showAiSuggestions && autoEvaluations[currentStudy.id] && (() => {
-                      const ai = autoEvaluations[currentStudy.id];
-                      const badgeCls =
-                        ai.decisione === 'includi'
-                          ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
-                          : ai.decisione === 'escludi'
-                          ? 'bg-rose-100 text-rose-800 border-rose-300'
-                          : 'bg-amber-100 text-amber-800 border-amber-300';
-                      const labelText =
-                        ai.decisione === 'includi'
-                          ? 'Includi'
-                          : ai.decisione === 'escludi'
-                          ? 'Escludi'
-                          : 'Da verificare';
-                      return (
-                        <div className="bg-indigo-50/50 border border-indigo-200/80 rounded-xl p-4 space-y-3">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <span className={`text-xs font-bold px-2.5 py-1 rounded-full border ${badgeCls}`}>
-                                {labelText} • {ai.confidenza}% confidenza
-                              </span>
-                              <span className="text-[11px] font-medium bg-white border border-slate-200 text-slate-600 px-2 py-0.5 rounded-full">
-                                {ai.method}
-                              </span>
-                            </div>
+                  <div className="grid grid-cols-3 gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => saveDecision('include', [], draftNotes, autoAdvance)}
+                      className="inline-flex items-center justify-center gap-2 text-sm font-bold bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-3 rounded-xl transition shadow-sm"
+                    >
+                      <span>✓ Includi</span>
+                      <kbd className="hidden sm:inline-block text-[10px] bg-emerald-700/80 px-1.5 py-0.5 rounded font-mono">
+                        I
+                      </kbd>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => saveDecision('maybe', [], draftNotes, autoAdvance)}
+                      className="inline-flex items-center justify-center gap-2 text-sm font-bold bg-amber-500 hover:bg-amber-600 text-white px-4 py-3 rounded-xl transition shadow-sm"
+                    >
+                      <span>? Verifica</span>
+                      <kbd className="hidden sm:inline-block text-[10px] bg-amber-600/80 px-1.5 py-0.5 rounded font-mono">
+                        M
+                      </kbd>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => saveDecision('exclude', [], draftNotes, autoAdvance)}
+                      className="inline-flex items-center justify-center gap-2 text-sm font-bold bg-rose-600 hover:bg-rose-700 text-white px-4 py-3 rounded-xl transition shadow-sm"
+                    >
+                      <span>✕ Escludi</span>
+                      <kbd className="hidden sm:inline-block text-[10px] bg-rose-700/80 px-1.5 py-0.5 rounded font-mono">
+                        E
+                      </kbd>
+                    </button>
+                  </div>
+
+                  <textarea
+                    rows={2}
+                    value={draftNotes}
+                    onChange={(e) => setDraftNotes(e.target.value)}
+                    placeholder="Note opzionali del revisore (es. motivo di esclusione)..."
+                    className="w-full text-xs border border-slate-300 rounded-xl p-2.5 outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
+
+                {/* PANNELLO VALUTAZIONE AUTOMATICA (AI / PAROLE CHIAVE) */}
+                <div className="pt-3 border-t border-slate-100">
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                    <div className="flex items-center gap-2">
+                      <Bot className="w-4 h-4 text-indigo-600" />
+                      <span className="text-xs font-bold uppercase tracking-wider text-indigo-900">
+                        Valutazione Automatica
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowAiSuggestions((v) => !v)}
+                        className={`text-[11px] font-semibold px-2.5 py-1 rounded-lg border transition ${
+                          showAiSuggestions
+                            ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                            : 'bg-slate-100 text-slate-500 border-slate-200'
+                        }`}
+                      >
+                        {showAiSuggestions ? 'Nascondi suggerimenti AI' : 'Mostra suggerimenti AI'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={aiLoadingStudyId === currentStudy.id}
+                        onClick={() => handleEvaluateStudy(currentStudy)}
+                        className="inline-flex items-center gap-1.5 text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white px-3 py-1.5 rounded-lg transition shadow-sm"
+                      >
+                        {aiLoadingStudyId === currentStudy.id ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Sparkles className="w-3.5 h-3.5" />
+                        )}
+                        {autoEvaluations[currentStudy.id] ? 'Rivaluta con AI' : 'Valuta con AI'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {showAiSuggestions && autoEvaluations[currentStudy.id] && (() => {
+                    const ai = autoEvaluations[currentStudy.id];
+                    const badgeCls =
+                      ai.decisione === 'includi'
+                        ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                        : ai.decisione === 'escludi'
+                        ? 'bg-rose-100 text-rose-800 border-rose-300'
+                        : 'bg-amber-100 text-amber-800 border-amber-300';
+                    const labelText =
+                      ai.decisione === 'includi'
+                        ? 'Includi'
+                        : ai.decisione === 'escludi'
+                        ? 'Escludi'
+                        : 'Da verificare';
+                    return (
+                      <div className="bg-indigo-50/50 border border-indigo-200/80 rounded-xl p-4 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className={`text-xs font-bold px-2.5 py-1 rounded-full border ${badgeCls}`}>
+                              {labelText} • {ai.confidenza}% confidenza
+                            </span>
+                            <span className="text-[11px] font-medium bg-white border border-slate-200 text-slate-600 px-2 py-0.5 rounded-full">
+                              {ai.method}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleApplyAiSuggestion(ai)}
+                            className="inline-flex items-center gap-1.5 text-xs font-semibold bg-white hover:bg-indigo-50 text-indigo-700 border border-indigo-300 px-3 py-1.5 rounded-lg transition"
+                          >
+                            <Zap className="w-3.5 h-3.5" />
+                            Applica suggerimento
+                          </button>
+                        </div>
+                        <p className="text-xs text-slate-700 leading-relaxed">{ai.motivazione}</p>
+                        {ai.checklist?.length > 0 && (
+                          <div>
                             <button
                               type="button"
-                              onClick={() => handleApplyAiSuggestion(ai)}
-                              className="inline-flex items-center gap-1.5 text-xs font-semibold bg-white hover:bg-indigo-50 text-indigo-700 border border-indigo-300 px-3 py-1.5 rounded-lg transition"
+                              onClick={() => setAiChecklistExpanded((v) => !v)}
+                              className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-700 hover:underline"
                             >
-                              <Zap className="w-3.5 h-3.5" />
-                              Applica suggerimento
-                            </button>
-                          </div>
-                          <p className="text-xs text-slate-700 leading-relaxed">{ai.motivazione}</p>
-                          {ai.checklist?.length > 0 && (
-                            <div>
-                              <button
-                                type="button"
-                                onClick={() => setAiChecklistExpanded((v) => !v)}
-                                className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-700 hover:underline"
-                              >
-                                {aiChecklistExpanded ? (
-                                  <ChevronUp className="w-3.5 h-3.5" />
-                                ) : (
-                                  <ChevronDown className="w-3.5 h-3.5" />
-                                )}
-                                {aiChecklistExpanded
-                                  ? 'Nascondi checklist criteri'
-                                  : `Mostra checklist criteri (${ai.checklist.length})`}
-                              </button>
-                              {aiChecklistExpanded && (
-                                <div className="mt-2 grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                                  {ai.checklist.map((item, idx) => (
-                                    <div
-                                      key={idx}
-                                      className="bg-white border border-slate-200 rounded-lg p-2 text-[11px]"
-                                    >
-                                      <div className="flex items-center justify-between gap-1 mb-0.5">
-                                        <span className="font-bold text-slate-800">{item.code}</span>
-                                        <span
-                                          className={`px-1.5 py-0.5 rounded font-semibold ${
-                                            item.status === 'soddisfatto'
-                                              ? 'bg-emerald-100 text-emerald-800'
-                                              : item.status === 'non_soddisfatto'
-                                              ? 'bg-rose-100 text-rose-800'
-                                              : 'bg-amber-100 text-amber-800'
-                                          }`}
-                                        >
-                                          {item.status.replace('_', ' ')}
-                                        </span>
-                                      </div>
-                                      <p className="text-slate-600 line-clamp-2">{item.note}</p>
-                                    </div>
-                                  ))}
-                                </div>
+                              {aiChecklistExpanded ? (
+                                <ChevronUp className="w-3.5 h-3.5" />
+                              ) : (
+                                <ChevronDown className="w-3.5 h-3.5" />
                               )}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })()}
-                  </div>
+                              {aiChecklistExpanded
+                                ? 'Nascondi checklist criteri'
+                                : `Mostra checklist criteri (${ai.checklist.length})`}
+                            </button>
+                            {aiChecklistExpanded && (
+                              <div className="mt-2 grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                                {ai.checklist.map((item, idx) => (
+                                  <div
+                                    key={idx}
+                                    className="bg-white border border-slate-200 rounded-lg p-2 text-[11px]"
+                                  >
+                                    <div className="flex items-center justify-between gap-1 mb-0.5">
+                                      <span className="font-bold text-slate-800">{item.code}</span>
+                                      <span
+                                        className={`px-1.5 py-0.5 rounded font-semibold ${
+                                          item.status === 'soddisfatto'
+                                            ? 'bg-emerald-100 text-emerald-800'
+                                            : item.status === 'non_soddisfatto'
+                                            ? 'bg-rose-100 text-rose-800'
+                                            : 'bg-amber-100 text-amber-800'
+                                        }`}
+                                      >
+                                        {item.status.replace('_', ' ')}
+                                      </span>
+                                    </div>
+                                    <p className="text-slate-600 line-clamp-2">{item.note}</p>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
+              </div>
+            </div>
+          </div>
         )}
 
         {/* ================= VISTA: INCOLLA ABSTRACT ================= */}
